@@ -37,7 +37,7 @@
 
 set -u
 
-VERSION="2.1"
+VERSION="2.1.1"
 
 # The protocol name is baked into the generated handler as well (netifd derives
 # proto_<name>_setup from it), so do not change it here alone.
@@ -783,9 +783,13 @@ PPP_OPTS="/etc/ppp/options.sstpm"
 # the handler settles to one attempt every RETRY_PACE seconds.
 FAST_TRIES=3
 RETRY_PACE=60
-# Rejected credentials are retried too, only rarely. Giving up for good would be
-# the wrong answer for a management tunnel: once the account is fixed on the
-# server, nobody could reach this router to tell it to try again.
+# A rejected login is not proof of a wrong password. After a link that broke off
+# the server may hold the old session for a while and turn the same account down
+# with the very same error 691. So the first AUTH_TRIES rejections in a row are
+# retried every RETRY_PACE seconds, and only then does it become AUTH_PACE. Giving
+# up for good would be the wrong answer for a management tunnel: once the account
+# is fixed on the server, nobody could reach this router to tell it to try again.
+AUTH_TRIES=5
 AUTH_PACE=900
 
 [ -n "$INCLUDE_ONLY" ] || {
@@ -862,7 +866,7 @@ proto_sstpm_setup() {
 	local ip serv_addr server port username password sstp_options log_level mtu
 	local resolvers
 	local _opts _local _peer _addrs _count _try _target _state _dest _cert
-	local _run _fail_file _fails _last _now _wait _pace
+	local _run _fail_file _fails _last _now _wait _pace _rejects
 
 	[ -f "$PPP_OPTS" ] || {
 		echo "Missing $PPP_OPTS, reinstall openwrt-sstp-tunnel"
@@ -880,7 +884,7 @@ proto_sstpm_setup() {
 	# how the handler walks the server's addresses and finds the one that answers;
 	# after that it settles to one attempt a minute and leaves the router alone.
 	#
-	# Rejected credentials get their own, much longer pace: see AUTH_PACE.
+	# Rejected logins are counted on their own: see AUTH_TRIES.
 	_run="/var/run/sstpm-${config}"
 	_fail_file="${_run}.fails"
 	_fails="$(cat "$_fail_file" 2>/dev/null)"
@@ -889,7 +893,12 @@ proto_sstpm_setup() {
 
 	_pace=0
 	[ "$_fails" -ge "$FAST_TRIES" ] && _pace="$RETRY_PACE"
-	[ -f "${_run}.auth" ] && _pace="$AUTH_PACE"
+	if [ -f "${_run}.auth" ]; then
+		_rejects="$(cat "${_run}.rejects" 2>/dev/null)"
+		case "$_rejects" in ''|*[!0-9]*) _rejects=1 ;; esac
+		_pace="$RETRY_PACE"
+		[ "$_rejects" -ge "$AUTH_TRIES" ] && _pace="$AUTH_PACE"
+	fi
 
 	if [ "$_pace" -gt 0 ]; then
 		_last="$(cat "${_run}.last" 2>/dev/null)"
@@ -900,7 +909,7 @@ proto_sstpm_setup() {
 				# Reported from here and not from teardown: netifd clears the
 				# errors of an interface every time it sets it up again.
 				proto_notify_error "$config" AUTH_FAILED
-				echo "Server rejected the username or password, next attempt in ${_wait}s, 'ifup ${config}' retries now"
+				echo "Server rejected the login, ${_rejects} in a row, next attempt in ${_wait}s, 'ifup ${config}' retries now"
 			elif [ "$_fails" = "$FAST_TRIES" ]; then
 				echo "Server unreachable so far, backing off to one attempt every ${RETRY_PACE}s"
 			fi
@@ -1045,13 +1054,13 @@ proto_sstpm_setup() {
 	/etc/init.d/firewall reload >/dev/null 2>&1
 
 	# Connected: the next outage starts counting from scratch.
-	rm -f "$_fail_file"
+	rm -f "$_fail_file" "${_run}.rejects"
 }
 
 proto_sstpm_teardown() {
 	local config="$1"
 	local _run="/var/run/sstpm-${config}"
-	local password _f
+	local password _f _n
 
 	# First of all: every proto_* call below starts a new JSON document, and the
 	# interface config is gone after that.
@@ -1063,13 +1072,18 @@ proto_sstpm_teardown() {
 	if [ -n "$ERROR" ]; then
 		# sstpc ended by itself. Its exit code says nothing about the reason, see
 		# the logfile note in setup.
-		grep -q 'authentication failed' "${_run}.log" 2>/dev/null && : > "${_run}.auth"
+		if grep -q 'authentication failed' "${_run}.log" 2>/dev/null; then
+			_n="$(cat "${_run}.rejects" 2>/dev/null)"
+			case "$_n" in ''|*[!0-9]*) _n=0 ;; esac
+			echo $(( _n + 1 )) > "${_run}.rejects"
+			: > "${_run}.auth"
+		fi
 	elif [ -f "${_run}.keep" ]; then
 		rm -f "${_run}.keep"
 	else
 		# Someone asked for this: ifdown, ifup, a config change, or the uplink
 		# went away. Whatever was counted before no longer applies.
-		rm -f "${_run}.fails" "${_run}.last" "${_run}.auth"
+		rm -f "${_run}.fails" "${_run}.last" "${_run}.auth" "${_run}.rejects"
 	fi
 
 	proto_kill_command "$config"
@@ -1422,7 +1436,7 @@ bring_up() {
 	while [ "$_waited" -lt "$UP_TIMEOUT" ]; do
 		_status="$(ifstatus "$NET_SECTION" 2>/dev/null)"
 		if [ -f "${RUN_PREFIX}.auth" ]; then
-			err "Server rejected the username or password."
+			err "Server rejected the login."
 			return 2
 		fi
 		case "$_status" in
@@ -1602,6 +1616,8 @@ install_cmd() {
 			echo "The server answered and turned the login down. Check the username and"
 			echo "password, and on the server that this account may use SSTP with"
 			echo "MS-CHAPv2. The package itself is fine and was not touched."
+			echo "If the account was in use a moment ago, the server may still hold that"
+			echo "session: wait two minutes and run the installer again."
 		elif [ "$UNREACHABLE" = "1" ]; then
 			echo "No SSTP server answered at ${SERVER}${PORT:+:$PORT}. That points at the"
 			echo "server side rather than at this router: check that it is up and"
@@ -1707,7 +1723,7 @@ status_cmd() {
 	echo
 	echo "=== interface ==="
 	ifstatus "$NET_SECTION" 2>/dev/null || echo "netifd does not know ${NET_SECTION}"
-	[ ! -f "${RUN_PREFIX}.auth" ] || echo "The server rejected the username or password on the last attempt."
+	[ ! -f "${RUN_PREFIX}.auth" ] || echo "The server rejected the login on the last attempt."
 
 	echo
 	echo "=== live rules ==="
