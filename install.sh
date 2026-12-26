@@ -2,8 +2,9 @@
 # openwrt-sstp-tunnel - management tunnel installer for OpenWrt.
 #
 # Builds an SSTP tunnel to a management server and opens, from that tunnel only,
-# SSH 22, HTTP 80 and ICMP echo to the router itself. Nothing else: no forwarding
-# into the client LAN, no default route, no DNS takeover.
+# SSH 22, HTTP 80 and ICMP echo to the router itself (plus HTTPS 443 when uhttpd
+# redirects there). Nothing else: no forwarding into the client LAN, no default
+# route, no DNS takeover.
 #
 # sstp-client 1.0.20-r1, the build shipped by 24.10 and 25.12, fails on OpenWrt
 # in two unrelated ways. This installer fixes both causes instead of papering
@@ -36,7 +37,7 @@
 
 set -u
 
-VERSION="2.0"
+VERSION="2.1"
 
 # The protocol name is baked into the generated handler as well (netifd derives
 # proto_<name>_setup from it), so do not change it here alone.
@@ -49,6 +50,10 @@ PPP_OPTS_FILE="/etc/ppp/options.${PROTO}"
 HOTPLUG_FILE="/etc/hotplug.d/iface/95-sstp-tunnel"
 BACKUP_DIR="/root/sstp-backup"
 STATE_DIR="/tmp/sstp-install"
+INSTALL_LOG="${STATE_DIR}/install.log"
+# Prefix of the handler's own state files: attempt counters, pppd's log and the
+# mark it leaves when the server rejects the credentials.
+RUN_PREFIX="/var/run/sstpm-${NET_SECTION}"
 
 PIN_VERSION="1.0.15-1"
 PIN_RELEASE="23.05.6"
@@ -125,12 +130,16 @@ then does everything else by itself: package, protocol handler, interface,
 firewall, autostart, bring-up and verification.
 
 Access granted from the tunnel to this router:
-  TCP 22, TCP 80, ICMP echo-request. Everything else is rejected.
+  TCP 22, TCP 80, ICMP echo-request. Everything else is rejected. TCP 443 is
+  added only when uhttpd redirects HTTP to HTTPS.
 
 While applying the configuration an unattended rollback is armed: if the
 installer does not confirm success within $ROLLBACK_WAIT seconds (lost session,
 broken config, unreachable router), /etc/config/network and /etc/config/firewall
 are restored from $BACKUP_DIR and the network is restarted.
+
+install and remove ask first when they are run over the tunnel itself. install
+then goes on in the background and logs to $INSTALL_LOG.
 USAGE
 
 	[ "$PIPED" = "1" ] && cat <<USAGE
@@ -286,6 +295,9 @@ ask_params() {
 	# list someone tuned for this router.
 	_cur_res="$(uci -q get "network.${NET_SECTION}.resolvers" || true)"
 	_def_res="${_cur_res:-$DEFAULT_RESOLVERS}"
+	# Same for sstpc's own options: that is where a CA certificate is set.
+	SSTP_OPTIONS="$(uci -q get "network.${NET_SECTION}.sstp_options" || true)"
+	[ -n "$SSTP_OPTIONS" ] || SSTP_OPTIONS="--tls-ext"
 
 	# Asked as a confirmation rather than as a blank to fill in: the common case
 	# is pressing Enter, and a prompt that only shows a default without saying
@@ -312,6 +324,12 @@ ask_params() {
 		*[\'\"\\]*) die "Username contains quotes or backslashes, sstpc cannot take it." ;;
 	esac
 
+	# sstpc hands the password to pppd as: password "<as is>". Escaping it here is
+	# not an option, sstpc derives the crypto binding from the same string.
+	case "$PASSWORD" in
+		*[\"\\]*) die "Password contains a double quote or a backslash, sstpc cannot pass it to pppd." ;;
+	esac
+
 	for _r in $RESOLVERS; do
 		is_ipv4 "$_r" || die "Bad DNS server address: '${_r}'"
 	done
@@ -324,6 +342,33 @@ ask_params() {
 	else
 		log "DNS for the tunnel: system resolver"
 	fi
+}
+
+# --------------------------------------------------------------- own session
+
+# Is this very SSH session coming in through the tunnel? Either it is addressed
+# to the tunnel's own IP, or the answers to its client leave through the tunnel.
+session_over_tunnel() {
+	_dev="sstp-${NET_SECTION}"
+	[ -n "${SSH_CONNECTION:-}" ] || return 1
+	ip link show "$_dev" >/dev/null 2>&1 || return 1
+
+	_client="$(echo "$SSH_CONNECTION" | awk '{ sub(/^::ffff:/, "", $1); print $1 }')"
+	_server="$(echo "$SSH_CONNECTION" | awk '{ sub(/^::ffff:/, "", $3); print $3 }')"
+	ip -4 -o addr show dev "$_dev" 2>/dev/null | grep -qF "inet ${_server} " && return 0
+	ip route get "$_client" 2>/dev/null | grep -qF "dev ${_dev} "
+}
+
+confirm_own_session() {
+	OVER_TUNNEL=0
+	session_over_tunnel || return 0
+	OVER_TUNNEL=1
+
+	echo
+	warn "This SSH session came in through the tunnel you are about to touch."
+	warn "$1"
+	_ans="$(trim "$(read_line "Type yes to go on" "no")")"
+	[ "$_ans" = "yes" ] || die "Nothing was changed."
 }
 
 # --------------------------------------------------------------- preflight
@@ -407,7 +452,8 @@ check_uplink() {
 
 # An SSTP server says nothing until it gets a TLS client hello, so a successful
 # probe looks like a connection that hangs. Anything that returns quickly with a
-# message is a real connect failure.
+# message is a real connect failure. Probes the addresses found above and not the
+# name, because that is what the tunnel will connect to.
 probe_port() {
 	have nc || return 0
 	_p="$1"
@@ -415,51 +461,61 @@ probe_port() {
 	# The nc in some busybox builds is the stripped one: no -w, no -z, just
 	# "nc IPADDR PORT". Feeding it flags only prints a usage text, so find out
 	# first and bound the run with timeout instead.
+	_nc="nc -w 5"
 	if nc -w 1 127.0.0.1 1 </dev/null 2>&1 | grep -qi '^usage'; then
 		have timeout || return 0
-		log "Probing TCP ${SERVER}:${_p}"
-		_out="$(timeout 5 nc "$SERVER" "$_p" </dev/null 2>&1)"
-		_rc="$?"
-		case "$_rc" in
-			0)         ok "Port ${_p} accepts connections" ;;
-			124|137|143) ok "Port ${_p} is open (server stays silent until the TLS handshake)" ;;
-			*)
-				warn "Cannot open TCP ${SERVER}:${_p}: ${_out:-exit ${_rc}}"
-				warn "Continuing, but the tunnel needs that port to be reachable."
-				;;
-		esac
-		return 0
+		_nc="timeout 5 nc"
 	fi
 
-	log "Probing TCP ${SERVER}:${_p}"
-	_out="$(nc -w 5 "$SERVER" "$_p" </dev/null 2>&1)"
-	_rc="$?"
-	if [ "$_rc" = "0" ]; then
-		ok "Port ${_p} accepts connections"
-	else
-		case "$_out" in
-			*timeout*)
+	_open=0
+	for _a in ${SERVER_IPS:-$SERVER}; do
+		log "Probing TCP ${_a}:${_p}"
+		_out="$($_nc "$_a" "$_p" </dev/null 2>&1)"
+		_rc="$?"
+		case "${_rc}:${_out}" in
+			0:*)
+				ok "Port ${_p} accepts connections"
+				_open=1
+				;;
+			124:*|137:*|143:*|*:*timeout*)
 				ok "Port ${_p} is open (server stays silent until the TLS handshake)"
+				_open=1
 				;;
 			*)
-				warn "Cannot open TCP ${SERVER}:${_p}: ${_out:-exit ${_rc}}"
-				warn "Continuing, but the tunnel needs that port to be reachable."
+				warn "Cannot open TCP ${_a}:${_p}: ${_out:-exit ${_rc}}"
 				;;
 		esac
-	fi
+		[ "$_open" = "0" ] || return 0
+	done
+	warn "Continuing, but the tunnel needs that port to be reachable."
+}
+
+# A daemon bound to the LAN address is listening too, but not for the tunnel.
+listens_for_tunnel() {
+	netstat -ltn 2>/dev/null | awk -v p="$1" -v ip="${_ip:-}" '
+		$4 == "0.0.0.0:" p || $4 == ":::" p || (ip != "" && $4 == ip ":" p) { found = 1 }
+		END { exit !found }'
 }
 
 check_listeners() {
 	have netstat || return 0
-	_l="$(netstat -ltn 2>/dev/null)"
-	case "$_l" in
-		*":22 "*) ;;
-		*) warn "Nothing is listening on TCP 22 (dropbear off?), SSH over the tunnel will fail." ;;
-	esac
-	case "$_l" in
-		*":80 "*) ;;
-		*) warn "Nothing is listening on TCP 80 (uhttpd off?), LuCI over the tunnel will fail." ;;
-	esac
+	listens_for_tunnel 22 || \
+		warn "TCP 22 is not open on all addresses (dropbear off or bound to one interface), SSH over the tunnel will fail."
+	listens_for_tunnel 80 || \
+		warn "TCP 80 is not open on all addresses (uhttpd off or bound to one interface), LuCI over the tunnel will fail."
+}
+
+# A fresh OpenWrt lets root in with an empty password. On the LAN that is a known
+# state, through the tunnel it is an open door for everyone on the server's side.
+check_root_password() {
+	awk -F: '$1 == "root" && $2 == "" { found = 1 } END { exit !found }' /etc/shadow 2>/dev/null || return 0
+	warn "root has NO PASSWORD, and the tunnel opens SSH and LuCI to the server's side."
+	warn "Set one now: passwd"
+}
+
+# With this on, uhttpd answers port 80 with nothing but a redirect to 443.
+https_redirect_on() {
+	[ "$(uci -q get uhttpd.main.redirect_https)" = "1" ]
 }
 
 # ---------------------------------------------------------------- backup
@@ -727,6 +783,10 @@ PPP_OPTS="/etc/ppp/options.sstpm"
 # the handler settles to one attempt every RETRY_PACE seconds.
 FAST_TRIES=3
 RETRY_PACE=60
+# Rejected credentials are retried too, only rarely. Giving up for good would be
+# the wrong answer for a management tunnel: once the account is fixed on the
+# server, nobody could reach this router to tell it to try again.
+AUTH_PACE=900
 
 [ -n "$INCLUDE_ONLY" ] || {
 	. /lib/functions.sh
@@ -779,6 +839,12 @@ sstpm_resolve() {
 	local servers="$2"
 	local s ips
 
+	# Already an address: asking DNS about it would only cost time.
+	case "$host" in
+		*[!0-9.]*) ;;
+		*) echo "$host"; return 0 ;;
+	esac
+
 	for s in $servers; do
 		ips="$(sstpm_lookup "$host" "$s")"
 		[ -n "$ips" ] && { echo "$ips"; return 0; }
@@ -795,8 +861,8 @@ proto_sstpm_setup() {
 	local ifname="sstp-$config"
 	local ip serv_addr server port username password sstp_options log_level mtu
 	local resolvers
-	local _opts _local _peer _addrs _count _try _target _state
-	local _fail_file _fails _last _now _wait
+	local _opts _local _peer _addrs _count _try _target _state _dest _cert
+	local _run _fail_file _fails _last _now _wait _pace
 
 	[ -f "$PPP_OPTS" ] || {
 		echo "Missing $PPP_OPTS, reinstall openwrt-sstp-tunnel"
@@ -813,23 +879,43 @@ proto_sstpm_setup() {
 	# a normal thing to live with. The first few tries stay quick, because that is
 	# how the handler walks the server's addresses and finds the one that answers;
 	# after that it settles to one attempt a minute and leaves the router alone.
-	_fail_file="/var/run/sstpm-${config}.fails"
+	#
+	# Rejected credentials get their own, much longer pace: see AUTH_PACE.
+	_run="/var/run/sstpm-${config}"
+	_fail_file="${_run}.fails"
 	_fails="$(cat "$_fail_file" 2>/dev/null)"
 	case "$_fails" in ''|*[!0-9]*) _fails=0 ;; esac
 	_now="$(cut -d. -f1 /proc/uptime)"
 
-	if [ "$_fails" -ge "$FAST_TRIES" ]; then
-		_last="$(cat "/var/run/sstpm-${config}.last" 2>/dev/null)"
+	_pace=0
+	[ "$_fails" -ge "$FAST_TRIES" ] && _pace="$RETRY_PACE"
+	[ -f "${_run}.auth" ] && _pace="$AUTH_PACE"
+
+	if [ "$_pace" -gt 0 ]; then
+		_last="$(cat "${_run}.last" 2>/dev/null)"
 		case "$_last" in ''|*[!0-9]*) _last=0 ;; esac
-		_wait=$(( RETRY_PACE - (_now - _last) ))
-		if [ "$_wait" -gt 0 ] && [ "$_wait" -le "$RETRY_PACE" ]; then
-			[ "$_fails" = "$FAST_TRIES" ] && echo "Server unreachable so far, backing off to one attempt every ${RETRY_PACE}s"
-			sleep "$_wait"
+		_wait=$(( _pace - (_now - _last) ))
+		if [ "$_wait" -gt 0 ] && [ "$_wait" -le "$_pace" ]; then
+			if [ -f "${_run}.auth" ]; then
+				# Reported from here and not from teardown: netifd clears the
+				# errors of an interface every time it sets it up again.
+				proto_notify_error "$config" AUTH_FAILED
+				echo "Server rejected the username or password, next attempt in ${_wait}s, 'ifup ${config}' retries now"
+			elif [ "$_fails" = "$FAST_TRIES" ]; then
+				echo "Server unreachable so far, backing off to one attempt every ${RETRY_PACE}s"
+			fi
+			# In short steps: netifd ends this script, not the sleep it is in,
+			# and that one would linger for the rest of the pause.
+			while [ "$_wait" -gt 0 ]; do
+				sleep $(( _wait > 5 ? 5 : _wait ))
+				_wait=$(( _wait - 5 ))
+			done
 		fi
 	fi
 
 	echo "$(( _fails + 1 ))" > "$_fail_file"
-	cut -d. -f1 /proc/uptime > "/var/run/sstpm-${config}.last"
+	cut -d. -f1 /proc/uptime > "${_run}.last"
+	rm -f "${_run}.auth"
 
 	_addrs=""
 	for ip in $(sstpm_resolve "$server" "$resolvers" | sort -u); do
@@ -840,30 +926,49 @@ proto_sstpm_setup() {
 	[ -n "$serv_addr" ] || {
 		echo "Could not resolve $server"
 		sleep 5
+		# netifd tears down without an exit code here, exactly as it does on a
+		# manual ifdown. Tell teardown apart, or the back-off would start over.
+		: > "${_run}.keep"
 		proto_setup_failed "$config"
 		exit 1
 	}
 
-	# sstp-client resolves the server itself and only ever tries the first
-	# address: sstp_client_lookup in src/sstp-client.c takes list->ai_addr from
-	# getaddrinfo and never walks the rest of the list. Names published through a
-	# service like KeenDNS carry several A records of which only some accept 443,
-	# and the local resolver keeps handing out the same cached order for the whole
-	# TTL, so one dead address in front means netifd retries into the same timeout
-	# for as long as that lasts. Walk the addresses here instead, one per attempt,
-	# and hand sstpc the name separately: --host is what it uses for SNI, the HTTP
-	# Host header and certificate verification, which matters when the endpoint is
-	# behind a host-routed proxy. The option is missing from --help but has been in
-	# the option table since 1.0.15.
+	# Always hand sstpc an address, never just the name. It resolves a name through
+	# the system resolver, which would make the "resolvers" list above pointless
+	# exactly when it matters, and it only ever tries the first address:
+	# sstp_client_lookup in src/sstp-client.c takes list->ai_addr from getaddrinfo
+	# and never walks the rest of the list. Names published through a service like
+	# KeenDNS carry several A records of which only some accept 443, and the local
+	# resolver keeps handing out the same cached order for the whole TTL, so one
+	# dead address in front means netifd retries into the same timeout for as long
+	# as that lasts. Walk the addresses here instead, one per attempt, and pass the
+	# name separately: --host is what sstpc uses for SNI and the HTTP Host header,
+	# which matters when the endpoint is behind a host-routed proxy. The option is
+	# missing from --help but has been in the option table since 1.0.15.
 	_count="$(echo $_addrs | wc -w)"
-	if [ "$_count" -gt 1 ]; then
-		_state="/var/run/sstpm-${config}.attempt"
-		_try="$(cat "$_state" 2>/dev/null)"
-		case "$_try" in ''|*[!0-9]*) _try=0 ;; esac
-		_target="$(echo $_addrs | cut -d' ' -f$(( _try % _count + 1 )))"
-		echo $(( (_try + 1) % _count )) > "$_state"
-		echo "Connecting to ${_target}, address $(( _try % _count + 1 )) of ${_count} for ${server}"
+	_state="${_run}.attempt"
+	_try="$(cat "$_state" 2>/dev/null)"
+	case "$_try" in ''|*[!0-9]*) _try=0 ;; esac
+	_target="$(echo $_addrs | cut -d' ' -f$(( _try % _count + 1 )))"
+	echo $(( (_try + 1) % _count )) > "$_state"
+	echo "Connecting to ${_target}, address $(( _try % _count + 1 )) of ${_count} for ${server}"
+
+	# With an explicit port sstpc compares "address:port" to "address", decides the
+	# server was given by name, and sends the bare address as the HTTP Host. So
+	# leave the default port out, and on any other one keep the name as long as the
+	# system resolver leads to the same single address.
+	[ "$port" = "443" ] && port=""
+	_dest="$_target"
+	if [ -n "$port" ] && [ "$_count" = "1" ] && [ "$_target" != "$server" ] &&
+		[ "$(resolveip -4 -t 5 "$server" 2>/dev/null)" = "$_target" ]; then
+		_dest="$server"
 	fi
+
+	# Certificate problems are only a warning unless a CA was named on purpose.
+	_cert="--cert-warn"
+	case " $sstp_options " in
+		*" --ca-cert "*|*" --ca-path "*) _cert="" ;;
+	esac
 
 	[ -n "$log_level" ] || log_level=1
 
@@ -886,30 +991,41 @@ proto_sstpm_setup() {
 		echo "file $PPP_OPTS"
 		echo "ifname $ifname"
 		echo "ipparam $config"
+		# sstpc exits with 0 when pppd is gone, whatever the reason was, so the
+		# only place that tells a wrong password from a dead link is pppd's own
+		# log. A private copy keeps a PPPoE WAN out of the picture.
+		echo "logfile ${_run}.log"
 		[ -n "$mtu" ] && echo "mtu $mtu" && echo "mru $mtu"
 	} > "$_opts"
+	: > "${_run}.log"
 
 	# Unquoted optional expansions on purpose: an empty argument would reach
 	# pppd as "" and be reported as an unrecognized option.
 	proto_run_command "$config" /usr/bin/sstpc \
-		--cert-warn \
+		$_cert \
 		--log-level "$log_level" \
 		--save-server-route \
 		--ipparam "$config" \
 		--user "$username" \
 		--password "$password" \
-		${_target:+--host "$server"} \
+		--host "$server" \
 		$sstp_options \
-		"${_target:-$server}${port:+:$port}" \
+		"${_dest}${port:+:$port}" \
 		file "$_opts"
 
 	# The ppp device shows up after sstpc and pppd have negotiated, netifd and
 	# fw4 need a nudge to attach the zone to it (same workaround as upstream).
 	# proto_set_keep matters here: ppp-up has already reported the address by
 	# now, and without keep this second update would drop it.
-	sleep 10
-
-	_local="$(ip -4 -o addr show dev "$ifname" 2>/dev/null | sed -n 's/.*inet \([0-9.]*\).*/\1/p' | head -1)"
+	# Slow links need more than a few seconds for TLS plus PPP, so wait for the
+	# address itself. If sstpc dies meanwhile, netifd ends this script right away.
+	_wait=0
+	while [ "$_wait" -lt 40 ]; do
+		sleep 1
+		_wait=$(( _wait + 1 ))
+		_local="$(ip -4 -o addr show dev "$ifname" 2>/dev/null | sed -n 's/.*inet \([0-9.]*\).*/\1/p' | head -1)"
+		[ -n "$_local" ] && { sleep 2; break; }
+	done
 	_peer="$(ip -4 -o addr show dev "$ifname" 2>/dev/null | sed -n 's/.*peer \([0-9.]*\).*/\1/p' | head -1)"
 
 	# Nothing came up, so there is nothing to attach the firewall zone to. This
@@ -934,19 +1050,39 @@ proto_sstpm_setup() {
 
 proto_sstpm_teardown() {
 	local config="$1"
+	local _run="/var/run/sstpm-${config}"
+	local password _f
 
-	case "$ERROR" in
-		11|19)
-			proto_notify_error "$config" AUTH_FAILED
-			proto_block_restart "$config"
-		;;
-		2)
-			proto_notify_error "$config" INVALID_OPTIONS
-			proto_block_restart "$config"
-		;;
-	esac
+	# First of all: every proto_* call below starts a new JSON document, and the
+	# interface config is gone after that.
+	json_get_vars password
+
+	# PPP was reached at all, so the server and the way to it are fine.
+	[ -s "${_run}.log" ] && : > "${_run}.ppp"
+
+	if [ -n "$ERROR" ]; then
+		# sstpc ended by itself. Its exit code says nothing about the reason, see
+		# the logfile note in setup.
+		grep -q 'authentication failed' "${_run}.log" 2>/dev/null && : > "${_run}.auth"
+	elif [ -f "${_run}.keep" ]; then
+		rm -f "${_run}.keep"
+	else
+		# Someone asked for this: ifdown, ifup, a config change, or the uplink
+		# went away. Whatever was counted before no longer applies.
+		rm -f "${_run}.fails" "${_run}.last" "${_run}.auth"
+	fi
+
 	proto_kill_command "$config"
 	rm -f "/var/etc/sstpm-${config}.options"
+
+	# sstpc gives pppd the password in a temporary file and leaves it behind when
+	# the server aborts the session: sstp_die exits without the cleanup. Take away
+	# the ones holding this very password, another SSTP client keeps its own.
+	for _f in /tmp/sstp-pppd.*; do
+		[ -f "$_f" ] || continue
+		[ "$(cat "$_f" 2>/dev/null)" = "password \"${password}\"" ] && rm -f "$_f"
+	done
+	return 0
 }
 
 [ -n "$INCLUDE_ONLY" ] || {
@@ -1019,17 +1155,21 @@ stop_tunnel() {
 	# streams go to /dev/null: before the first install there is nothing to stop.
 	ifdown "$NET_SECTION" >/dev/null 2>&1 || true
 
-	# Kill only what belongs to this tunnel: sstpc is started with
-	# "--ipparam sstp" and its pppd with "ifname sstp-sstp". A PPPoE WAN or a
-	# second tunnel must survive.
+	# Kill only what belongs to this tunnel: both sstpc and its pppd carry the
+	# generated options file on the command line, and versions before that had
+	# "--ipparam sstp". A PPPoE WAN or a second tunnel must survive.
 	if have pgrep; then
-		for _p in $(pgrep -f "ipparam ${NET_SECTION}" 2>/dev/null) \
-			  $(pgrep -f "ifname sstp-${NET_SECTION}" 2>/dev/null); do
+		for _p in $(pgrep -f "sstpm-${NET_SECTION}\.options" 2>/dev/null) \
+			  $(pgrep -f "ipparam ${NET_SECTION} " 2>/dev/null); do
 			kill "$_p" 2>/dev/null || true
 		done
 	else
 		killall sstpc 2>/dev/null || true
 	fi
+
+	# The counters belong to the attempts that just ended. Left behind, they make
+	# the next bring-up sleep through most of the time it is given.
+	rm -f "${RUN_PREFIX}".*
 }
 
 configure_network() {
@@ -1041,7 +1181,7 @@ configure_network() {
 	[ -z "$PORT" ] || uci set "network.${NET_SECTION}.port=${PORT}"
 	uci set "network.${NET_SECTION}.username=${USERNAME}"
 	uci set "network.${NET_SECTION}.password=${PASSWORD}"
-	uci set "network.${NET_SECTION}.sstp_options=--tls-ext"
+	uci set "network.${NET_SECTION}.sstp_options=${SSTP_OPTIONS}"
 	if [ -n "$RESOLVERS" ]; then
 		uci set "network.${NET_SECTION}.resolvers=${RESOLVERS}"
 	else
@@ -1057,7 +1197,9 @@ configure_network() {
 }
 
 configure_firewall() {
-	log "Configuring the ${ZONE} firewall zone: 22, 80, ping in, nothing else"
+	OPEN_PORTS="TCP 22, TCP 80"
+	https_redirect_on && OPEN_PORTS="${OPEN_PORTS}, TCP 443"
+	log "Configuring the ${ZONE} firewall zone: ${OPEN_PORTS}, ping in, nothing else"
 
 	uci set "firewall.${ZONE}=zone"
 	uci set "firewall.${ZONE}.name=${ZONE}"
@@ -1080,6 +1222,15 @@ configure_firewall() {
 	uci set firewall.allow_http_from_sstp.dest_port=80
 	uci set firewall.allow_http_from_sstp.target=ACCEPT
 
+	if https_redirect_on; then
+		uci set firewall.allow_https_from_sstp=rule
+		uci set firewall.allow_https_from_sstp.name=Allow-HTTPS-from-SSTP
+		uci set firewall.allow_https_from_sstp.src="$ZONE"
+		uci set firewall.allow_https_from_sstp.proto=tcp
+		uci set firewall.allow_https_from_sstp.dest_port=443
+		uci set firewall.allow_https_from_sstp.target=ACCEPT
+	fi
+
 	uci set firewall.allow_ping_from_sstp=rule
 	uci set firewall.allow_ping_from_sstp.name=Allow-Ping-from-SSTP
 	uci set firewall.allow_ping_from_sstp.src="$ZONE"
@@ -1091,32 +1242,78 @@ configure_firewall() {
 
 # ------------------------------------------------------------------ rollback
 
-# Armed before the first service restart: if this installer never confirms
-# success, the previous configs come back without anyone having to log in.
+# Armed before the running tunnel is touched: if this installer never confirms
+# success, the previous state comes back without anyone having to log in. The same
+# script does the immediate rollback, so there is one way back and not two.
 rollback_arm() {
-	mkdir -p "$STATE_DIR"
-	rm -f "${STATE_DIR}/ok"
+	mkdir -p "${STATE_DIR}/files"
+	rm -f "${STATE_DIR}/files/"*
+
+	# The watchdog acts only while this file names its own run. Taking the file
+	# away disarms it, and so does a newer run or a remove: a mark that says
+	# "success" instead could be cleaned up before the watchdog has seen it.
+	RUN_ID="$$-$(cut -d' ' -f1 /proc/uptime)"
+	echo "$RUN_ID" > "${STATE_DIR}/armed"
+
+	# On a reinstall the previous handler and hotplug script are part of what
+	# worked, so they are kept next to the configs.
+	for _f in "$PROTO_FILE" "$PPP_OPTS_FILE" "$HOTPLUG_FILE"; do
+		[ ! -f "$_f" ] || cp -p "$_f" "${STATE_DIR}/files/"
+	done
 
 	cat > "${STATE_DIR}/rollback.sh" <<EOF
 #!/bin/sh
-waited=0
-while [ "\$waited" -lt ${ROLLBACK_WAIT} ]; do
-	[ -f "${STATE_DIR}/ok" ] && exit 0
-	sleep 5
-	waited="\$(( waited + 5 ))"
-done
+if [ "\${1:-}" != "now" ]; then
+	waited=0
+	while [ "\$waited" -lt ${ROLLBACK_WAIT} ]; do
+		sleep 5
+		waited="\$(( waited + 5 ))"
+		[ "\$(cat "${STATE_DIR}/armed" 2>/dev/null)" = "${RUN_ID}" ] || exit 0
+	done
+	logger -t sstp-tunnel "installer did not confirm success in ${ROLLBACK_WAIT}s, restoring previous config"
+fi
 
-logger -t sstp-tunnel "installer did not confirm success in ${ROLLBACK_WAIT}s, restoring previous config"
-ifdown ${NET_SECTION} 2>/dev/null
-killall sstpc 2>/dev/null
+ifdown ${NET_SECTION} >/dev/null 2>&1
+for p in \$(pgrep -f "sstpm-${NET_SECTION}\\.options" 2>/dev/null); do
+	kill "\$p" 2>/dev/null
+done
+uci -q revert network
+uci -q revert firewall
 cp "${NET_BAK}" /etc/config/network
 cp "${FW_BAK}" /etc/config/firewall
-rm -f "${HOTPLUG_FILE}"
-/etc/init.d/firewall restart >/dev/null 2>&1
-/etc/init.d/network restart >/dev/null 2>&1
+
+restore() {
+	if [ -f "${STATE_DIR}/files/\${1##*/}" ]; then
+		cp -p "${STATE_DIR}/files/\${1##*/}" "\$1"
+	else
+		rm -f "\$1"
+	fi
+}
+restore "${HOTPLUG_FILE}"
+# netifd keeps a handler it has seen registered, so on a first install the new
+# one stays in place, inactive.
+[ ! -f "${STATE_DIR}/files/${PROTO_FILE##*/}" ] || restore "${PROTO_FILE}"
+[ ! -f "${STATE_DIR}/files/${PPP_OPTS_FILE##*/}" ] || restore "${PPP_OPTS_FILE}"
+rm -f "${RUN_PREFIX}".*
+
+if [ "\${1:-}" = "now" ]; then
+	/etc/init.d/firewall reload >/dev/null 2>&1
+	/etc/init.d/network reload >/dev/null 2>&1
+else
+	/etc/init.d/firewall restart >/dev/null 2>&1
+	/etc/init.d/network restart >/dev/null 2>&1
+	sleep 8
+fi
+# ifdown above cleared autostart in netifd, and a reload does not bring it back:
+# without this the tunnel that worked before would stay down after a rollback.
+if uci -q get network.${NET_SECTION}.proto >/dev/null; then
+	sleep 2
+	ifup ${NET_SECTION} >/dev/null 2>&1
+fi
 logger -t sstp-tunnel "previous config restored"
 EOF
 	chmod 755 "${STATE_DIR}/rollback.sh"
+	sh -n "${STATE_DIR}/rollback.sh" || die "Generated rollback.sh is not valid shell."
 
 	if have setsid; then
 		setsid "${STATE_DIR}/rollback.sh" >/dev/null 2>&1 &
@@ -1124,24 +1321,46 @@ EOF
 		"${STATE_DIR}/rollback.sh" >/dev/null 2>&1 &
 	fi
 
+	# From here on every way out that is not a success goes through the rollback.
+	# Losing the terminal is not a way out: a session that drops because the
+	# network is being reconfigured must not take the installer with it.
+	APPLYING=1
+	trap 'on_exit' EXIT
+	trap 'exit 130' INT TERM
+	trap '' HUP PIPE
+
 	ok "Unattended rollback armed for ${ROLLBACK_WAIT}s"
 }
 
+on_exit() {
+	_code="$?"
+	[ "${APPLYING:-0}" = "0" ] || rollback_now
+	exit "$_code"
+}
+
 rollback_disarm() {
-	mkdir -p "$STATE_DIR"
-	: > "${STATE_DIR}/ok"
+	APPLYING=0
+	rm -f "${STATE_DIR}/armed"
 }
 
 rollback_now() {
 	warn "Restoring the previous configuration"
 	rollback_disarm
-	stop_tunnel
-	cp "$NET_BAK" /etc/config/network 2>/dev/null || true
-	cp "$FW_BAK" /etc/config/firewall 2>/dev/null || true
-	rm -f "$HOTPLUG_FILE"
-	/etc/init.d/firewall reload >/dev/null 2>&1 || true
-	/etc/init.d/network reload >/dev/null 2>&1 || true
-	warn "Rolled back. ${PROTO_FILE} is left in place but inactive."
+	"${STATE_DIR}/rollback.sh" now
+	if uci -q get "network.${NET_SECTION}.proto" >/dev/null; then
+		warn "Rolled back, the previous tunnel is being brought up again."
+	else
+		warn "Rolled back. ${PROTO_FILE} is left in place but inactive."
+	fi
+}
+
+# Everything was asked by now, so a session that is about to lose its own link
+# can let go: the rest is written to a file that survives it.
+detach_output() {
+	[ "${OVER_TUNNEL:-0}" = "1" ] || return 0
+	warn "This session drops now. Connect again in two or three minutes and look at"
+	warn "${INSTALL_LOG}. If the new tunnel fails, the previous one comes back by itself."
+	exec > "$INSTALL_LOG" 2>&1
 }
 
 # -------------------------------------------------------------------- apply
@@ -1192,11 +1411,20 @@ tunnel_ipv4() {
 
 bring_up() {
 	log "Bringing the tunnel up, waiting up to ${UP_TIMEOUT}s"
-	ifup "$NET_SECTION" >/dev/null 2>&1 || true
+	# A new interface is started by the network reload already. ifup would only cut
+	# that attempt off halfway through the login and start over.
+	case "$(ifstatus "$NET_SECTION" 2>/dev/null)" in
+		*'"pending": true'*|*'"up": true'*) ;;
+		*) ifup "$NET_SECTION" >/dev/null 2>&1 || true ;;
+	esac
 
 	_waited=0
 	while [ "$_waited" -lt "$UP_TIMEOUT" ]; do
 		_status="$(ifstatus "$NET_SECTION" 2>/dev/null)"
+		if [ -f "${RUN_PREFIX}.auth" ]; then
+			err "Server rejected the username or password."
+			return 2
+		fi
 		case "$_status" in
 			*AUTH_FAILED*)  err "Server rejected the credentials (AUTH_FAILED)."; return 2 ;;
 			*NO_PPP_OPTIONS*) err "The handler cannot find ${PPP_OPTS_FILE}."; return 2 ;;
@@ -1210,23 +1438,34 @@ bring_up() {
 		esac
 		sleep 3
 		_waited="$(( _waited + 3 ))"
-		# The handler itself waits 10s before its second interface update, so
-		# without this the installer looks frozen for over a minute.
+		# Without this the installer looks frozen for over a minute.
 		[ "$(( _waited % 15 ))" = "0" ] && log "still negotiating, ${_waited}s of ${UP_TIMEOUT}s"
 	done
 	return 1
 }
 
-# Remember how long the ring buffer is, so the overflow check below only ever
-# looks at lines produced by our own attempt. A stale "unrecognized option" from
-# an earlier attempt must not trigger the version pin.
+# Leave a line of our own in the log, so the checks below only ever look at what
+# our own attempt produced: a stale "unrecognized option" from an earlier one must
+# not trigger the version pin. Counting lines does not work here. logread is a ring
+# buffer, and once it is full its length stops growing while old lines fall out.
 log_mark() {
-	LOG_MARK="$(logread 2>/dev/null | wc -l | tr -d ' ')"
-	[ -n "$LOG_MARK" ] || LOG_MARK="0"
+	LOG_MARK="install attempt $$-$(cut -d' ' -f1 /proc/uptime)"
+	logger -t sstp-tunnel "$LOG_MARK"
 }
 
+# Everything after the mark. If the mark itself has already fallen out of the
+# buffer, whatever is left is newer than it.
 log_since_mark() {
-	logread 2>/dev/null | tail -n "+$(( ${LOG_MARK:-0} + 1 ))"
+	logread 2>/dev/null | awk -v mark="$LOG_MARK" '
+		index($0, mark) { n = 0; next }
+		{ line[n++] = $0 }
+		END { for (i = 0; i < n; i++) print line[i] }'
+}
+
+# What to show a human. dropbear logs to the "authpriv" facility, and its lines
+# would push out the ones that matter.
+tunnel_log() {
+	logread 2>/dev/null | grep -v 'dropbear\[' | grep -Ei 'sstp|pppd|chap|auth' | tail -n "$1"
 }
 
 # Did we hit the args[20] overflow? That is one of the two defects the pin fixes.
@@ -1237,14 +1476,18 @@ hit_arg_overflow() {
 # The other one: no MD4, so no password hash, so a crypto binding the server
 # rejects as "invalid Compound MAC" while the router's log looks almost clean.
 hit_md4_failure() {
-	log_since_mark | grep -qi 'could not create password hash'
+	log_since_mark | grep -qiE 'could not create password hash|could not load legacy crypto provider'
 }
 
-# Neither of the above: the server simply did not answer. Nothing about this
-# router is wrong, so neither the version pin nor the rollback has any business
-# running, and the configuration should stay in place for netifd to retry.
+# Neither of the above: the server did not answer, or something that is not an SSTP
+# server did. Nothing about this router is wrong, so the version pin has no business
+# running. "HTTP handshake" is here because that is how sstpc reports a refused
+# connection. An attempt that got as far as pppd did reach the server, so it does
+# not count, whatever the other addresses said.
 hit_server_unreachable() {
-	log_since_mark | grep -qiE 'connect timed out|could not complete connect|could not resolve'
+	[ ! -f "${RUN_PREFIX}.ppp" ] || return 1
+	log_since_mark | grep -qiE \
+		'connect timed out|could not (complete )?connect|could not (resolve|lookup)|http handshake'
 }
 
 verify() {
@@ -1283,6 +1526,7 @@ verify() {
 	fi
 
 	check_listeners
+	check_root_password
 	return "$_rc"
 }
 
@@ -1293,6 +1537,7 @@ install_cmd() {
 	detect_platform
 	check_resources
 	ask_params
+	confirm_own_session "It will drop, and the installer will go on in the background."
 	check_uplink
 
 	backup_configs
@@ -1300,6 +1545,9 @@ install_cmd() {
 	install_package
 	check_package_files
 
+	# The way back comes first: stop_tunnel may cut the very session this runs in.
+	rollback_arm
+	detach_output
 	stop_tunnel
 	install_proto_files
 	install_hotplug
@@ -1308,10 +1556,11 @@ install_cmd() {
 	configure_network
 	configure_firewall
 
-	rollback_arm
+	# Before apply_config: the first attempt starts as soon as netifd sees the
+	# new interface.
+	log_mark
 	apply_config
 
-	log_mark
 	bring_up
 	_up="$?"
 
@@ -1320,7 +1569,8 @@ install_cmd() {
 	# a rollback; it only means the version pin has nothing to fix here and must
 	# not downgrade a package over someone else's outage.
 	UNREACHABLE=0
-	[ "$_up" = "1" ] && hit_server_unreachable && UNREACHABLE=1
+	[ "$_up" = "1" ] && ! hit_arg_overflow && ! hit_md4_failure &&
+		hit_server_unreachable && UNREACHABLE=1
 
 	# A timeout (1), unlike rejected credentials (2), can still be a package
 	# defect, so try the known good build once before giving up.
@@ -1346,12 +1596,16 @@ install_cmd() {
 		err "The tunnel did not come up."
 		echo
 		echo "--- last SSTP/PPP log lines ---"
-		logread 2>/dev/null | grep -Ei 'sstp|pppd|chap|auth' | tail -25
+		tunnel_log 25
 		echo "-------------------------------"
-		if [ "$UNREACHABLE" = "1" ]; then
-			echo "${SERVER}${PORT:+:$PORT} never answered. That points at the server"
-			echo "side rather than at this router: check that it is up and reachable,"
-			echo "then run the installer again."
+		if [ "$_up" = "2" ]; then
+			echo "The server answered and turned the login down. Check the username and"
+			echo "password, and on the server that this account may use SSTP with"
+			echo "MS-CHAPv2. The package itself is fine and was not touched."
+		elif [ "$UNREACHABLE" = "1" ]; then
+			echo "No SSTP server answered at ${SERVER}${PORT:+:$PORT}. That points at the"
+			echo "server side rather than at this router: check that it is up and"
+			echo "reachable, then run the installer again."
 		else
 			echo "If this log looks clean, check the server side too: when the crypto"
 			echo "binding fails, the server logs 'invalid Compound MAC' right after a"
@@ -1366,7 +1620,7 @@ install_cmd() {
 		rollback_disarm
 		echo
 		echo "=== done ==="
-		echo "From the tunnel this router accepts only TCP 22, TCP 80 and ping."
+		echo "From the tunnel this router accepts only ${OPEN_PORTS} and ping."
 		echo "Server: ${SERVER}${PORT:+:$PORT}   interface: ${NET_SECTION}   protocol: ${PROTO}"
 		[ "$PINNED" = "1" ] && echo "sstp-client was pinned to ${PIN_VERSION}: an opkg upgrade will undo that."
 		echo "Status any time: ${SELF_CMD} status"
@@ -1416,7 +1670,11 @@ status_cmd() {
 
 	echo
 	echo "=== network config ==="
-	uci show "network.${NET_SECTION}" 2>/dev/null | sed "s/password='.*'/password='***'/" || echo "not configured"
+	if uci -q get "network.${NET_SECTION}.proto" >/dev/null; then
+		uci show "network.${NET_SECTION}" 2>/dev/null | sed "s/password='.*'/password='***'/"
+	else
+		echo "not configured"
+	fi
 
 	echo
 	echo "=== dns ==="
@@ -1442,13 +1700,14 @@ status_cmd() {
 
 	echo
 	echo "=== firewall config ==="
-	for _s in "$ZONE" allow_ssh_from_sstp allow_http_from_sstp allow_ping_from_sstp; do
+	for _s in "$ZONE" allow_ssh_from_sstp allow_http_from_sstp allow_https_from_sstp allow_ping_from_sstp; do
 		uci show "firewall.${_s}" 2>/dev/null || true
 	done
 
 	echo
 	echo "=== interface ==="
 	ifstatus "$NET_SECTION" 2>/dev/null || echo "netifd does not know ${NET_SECTION}"
+	[ ! -f "${RUN_PREFIX}.auth" ] || echo "The server rejected the username or password on the last attempt."
 
 	echo
 	echo "=== live rules ==="
@@ -1468,13 +1727,15 @@ status_cmd() {
 
 	echo
 	echo "=== recent log ==="
-	logread 2>/dev/null | grep -Ei 'sstp|pppd|chap|auth' | tail -40 || true
+	tunnel_log 40
 }
 
 remove_cmd() {
 	require_root
 	detect_platform
+	confirm_own_session "Removing it cuts this session off, and there is no way back in through it."
 	backup_configs
+	trap '' HUP PIPE
 
 	log "Removing the tunnel configuration"
 	stop_tunnel
@@ -1482,7 +1743,7 @@ remove_cmd() {
 	uci commit network || true
 	uci commit firewall || true
 
-	rm -f "$HOTPLUG_FILE" "$PROTO_FILE" "$PPP_OPTS_FILE"
+	rm -f "$HOTPLUG_FILE" "$PROTO_FILE" "$PPP_OPTS_FILE" /tmp/sstp-tunnel-nudge.lock
 	rm -rf "$STATE_DIR"
 
 	# A reload is enough to drop the interface. netifd keeps the now deleted
