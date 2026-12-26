@@ -37,7 +37,7 @@
 
 set -u
 
-VERSION="2.1.1"
+VERSION="2.2"
 
 # The protocol name is baked into the generated handler as well (netifd derives
 # proto_<name>_setup from it), so do not change it here alone.
@@ -54,6 +54,9 @@ INSTALL_LOG="${STATE_DIR}/install.log"
 # Prefix of the handler's own state files: attempt counters, pppd's log and the
 # mark it leaves when the server rejects the credentials.
 RUN_PREFIX="/var/run/sstpm-${NET_SECTION}"
+# Routing table for answers, see sstpm_reply_add in the handler. The number is
+# written there as well, so do not change it here alone.
+REPLY_TABLE="166"
 
 PIN_VERSION="1.0.15-1"
 PIN_RELEASE="23.05.6"
@@ -792,6 +795,10 @@ RETRY_PACE=60
 AUTH_TRIES=5
 AUTH_PACE=900
 
+# Routing table and rule priority for answers that go back into the tunnel.
+REPLY_TABLE=166
+REPLY_PRIO=900
+
 [ -n "$INCLUDE_ONLY" ] || {
 	. /lib/functions.sh
 	. ../netifd-proto.sh
@@ -858,6 +865,35 @@ sstpm_resolve() {
 	[ -n "$ips" ] && { echo "$ips"; return 0; }
 
 	sstpm_lookup "$host"
+}
+
+# Send answers back the way the question came. The only route into the tunnel is
+# the one to the server itself, so a request from a machine behind the server
+# would arrive here and its answer would leave through the WAN and get lost.
+#
+# The rule matches on the tunnel's own address as the source. Nothing but answers
+# to connections made to that address has it, so the default route and everything
+# else on the router stay as they are. It has to come before the main table, or a
+# LAN that uses the same subnet as the server's side would swallow the answers,
+# and before mwan3, which starts at 1001.
+sstpm_reply_clear() {
+	local n=0
+
+	while [ "$n" -lt 8 ] &&
+		ip -4 rule del priority "$REPLY_PRIO" table "$REPLY_TABLE" 2>/dev/null; do
+		n=$(( n + 1 ))
+	done
+	ip -4 route flush table "$REPLY_TABLE" >/dev/null 2>&1
+}
+
+sstpm_reply_add() {
+	local ifname="$1"
+	local addr="$2"
+
+	sstpm_reply_clear
+	ip -4 route replace default dev "$ifname" table "$REPLY_TABLE" &&
+		ip -4 rule add from "$addr" table "$REPLY_TABLE" priority "$REPLY_PRIO" ||
+		echo "Could not add the reply route, only the server itself will reach this router"
 }
 
 proto_sstpm_setup() {
@@ -1043,6 +1079,8 @@ proto_sstpm_setup() {
 	# seconds for as long as the outage lasts.
 	[ -n "$_local" ] || return 0
 
+	sstpm_reply_add "$ifname" "$_local"
+
 	proto_init_update "$ifname" 1
 	proto_set_keep 1
 	# Same address ppp-up reported, repeated from the device itself: netifd
@@ -1087,6 +1125,7 @@ proto_sstpm_teardown() {
 	fi
 
 	proto_kill_command "$config"
+	sstpm_reply_clear
 	rm -f "/var/etc/sstpm-${config}.options"
 
 	# sstpc gives pppd the password in a temporary file and leaves it behind when
@@ -1504,6 +1543,11 @@ hit_server_unreachable() {
 		'connect timed out|could not (complete )?connect|could not (resolve|lookup)|http handshake'
 }
 
+reply_rule_live() {
+	ip -4 rule 2>/dev/null | grep -q "lookup ${REPLY_TABLE} *\$" &&
+		ip -4 route show table "$REPLY_TABLE" 2>/dev/null | grep -q "^default dev sstp-${NET_SECTION}"
+}
+
 verify() {
 	_rc=0
 
@@ -1521,6 +1565,18 @@ verify() {
 	else
 		err "The tunnel has no IPv4 address"
 		_rc=1
+	fi
+
+	# The handler adds it right after it has seen the address, so give it a moment.
+	_n=0
+	while [ "$_n" -lt 6 ] && ! reply_rule_live; do
+		sleep 1
+		_n="$(( _n + 1 ))"
+	done
+	if reply_rule_live; then
+		ok "Answers go back through the tunnel"
+	else
+		warn "No reply route: only the server itself will reach this router, not the machines behind it."
 	fi
 
 	if have nft; then
@@ -1637,6 +1693,7 @@ install_cmd() {
 		echo
 		echo "=== done ==="
 		echo "From the tunnel this router accepts only ${OPEN_PORTS} and ping."
+		echo "Connect to it by its tunnel address: ${_ip}"
 		echo "Server: ${SERVER}${PORT:+:$PORT}   interface: ${NET_SECTION}   protocol: ${PROTO}"
 		[ "$PINNED" = "1" ] && echo "sstp-client was pinned to ${PIN_VERSION}: an opkg upgrade will undo that."
 		echo "Status any time: ${SELF_CMD} status"
@@ -1724,6 +1781,15 @@ status_cmd() {
 	echo "=== interface ==="
 	ifstatus "$NET_SECTION" 2>/dev/null || echo "netifd does not know ${NET_SECTION}"
 	[ ! -f "${RUN_PREFIX}.auth" ] || echo "The server rejected the login on the last attempt."
+
+	echo
+	echo "=== reply route ==="
+	if reply_rule_live; then
+		ip -4 rule | grep "lookup ${REPLY_TABLE} *\$"
+		ip -4 route show table "$REPLY_TABLE"
+	else
+		echo "none, only the server itself can reach this router"
+	fi
 
 	echo
 	echo "=== live rules ==="
