@@ -37,7 +37,7 @@
 
 set -u
 
-VERSION="2.2"
+VERSION="2.2.1"
 
 # The protocol name is baked into the generated handler as well (netifd derives
 # proto_<name>_setup from it), so do not change it here alone.
@@ -1077,7 +1077,17 @@ proto_sstpm_setup() {
 	# is the ordinary state while the server is down, and it must stay cheap: a
 	# fw4 reload on every retry would mean rebuilding the whole ruleset every few
 	# seconds for as long as the outage lasts.
-	[ -n "$_local" ] || return 0
+	#
+	# The attempt itself has to end here as well. sstpc has no timeout of its own:
+	# a server, or a proxy in front of it, that accepts the connection and then
+	# never answers keeps it waiting for good, with netifd reporting "pending" and
+	# nothing left to start another try. Once it is gone netifd tears the attempt
+	# down and comes back with the next address, paced like any other failure.
+	[ -n "$_local" ] || {
+		echo "No tunnel after ${_wait}s with ${_target}, dropping this attempt"
+		proto_kill_command "$config"
+		return 0
+	}
 
 	sstpm_reply_add "$ifname" "$_local"
 
